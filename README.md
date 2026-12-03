@@ -15,12 +15,12 @@ Memphis Grizzlies at Portland Trail Blazers  2026-12-06 03:00  Memphis Grizzlies
 Green Bay Packers at New Orleans Saints      2026-12-06 18:00  New Orleans Saints     0.280   0.312  +3.1  57
 ```
 
-Real output, read 3 December 2026, games in play left out.
+Output of 3 December 2026, with games in play left out.
 
 - **Kalshi** is the price of one contract that pays $1 if that side wins.
 - **Fair** is the sportsbook price with the bookmaker margin removed (see below).
 - **Gap** is Fair minus Kalshi, in points of probability. A positive gap means Kalshi sells that side for less than the sportsbooks think it is worth. A negative gap means it is dearer.
-- **Books** is how many sportsbooks the fair price was built from.
+- **Books** is how many sportsbook sites the fair price was built from. A brand's sites in different countries count separately.
 
 ## Run it
 
@@ -62,15 +62,15 @@ python3 bot.py --league nba,nfl --trade --stake 5 --max-orders 3
 
 What an order is:
 
-- A buy of as many contracts as `--stake` dollars covers, at the price in the table rounded down to a cent, or better. It never pays more than the price it printed.
+- A buy of as many contracts as `--stake` dollars covers, at the price in the table or better. Fees come on top.
 - Immediate or cancel. Whatever does not fill at once is cancelled, so no order is left resting on the book.
-- One order per market. Each order is written to `orders.json` before it is sent, and a market already in that file is skipped on later runs. Delete the file to start again.
+- One order per market. Each order is written to `orders.json`, next to `bot.py`, before it is sent. A market recorded there as bought is skipped on later runs. So is one whose answer never came back, because that order may have gone through: check your account, then remove its entry to let the bot try again. A market where nothing was bought is tried again on the next run.
 
 What it skips: games in play and sides where Kalshi is dearer than fair. It never sells.
 
 Your keys stay on your computer. The key file is read from your disk and only signs requests sent to Kalshi. dino.markets receives your dino.markets API key and nothing else.
 
-The order step is new. Start with the default $5 stake and read `orders.json` after the first run.
+The order step is new. Start with the default $5 stake. Each order prints `bought`, `none` or `check`, and `orders.json` keeps the same record.
 
 ## How the fair price is built
 
@@ -82,7 +82,7 @@ Prediction markets and betting exchanges are left out of the fair price, so it c
 
 ## Limits
 
-- The gap does not include Kalshi fees or the cost of moving money in and out.
+- The gap and the price cap do not include Kalshi fees or the cost of moving money in and out.
 - A big gap is sometimes a stale price or news one side has not caught up with. dino.markets reads Kalshi about every 10 seconds and sportsbooks every 30 seconds to 5 minutes.
 - Sportsbooks can be wrong. A fair price from many books is a good estimate, and no more than that.
 - You can lose money. This is a tool, not advice.

@@ -28,7 +28,8 @@ VENUE = "kalshi"
 VENUE_NAME = "Kalshi"
 KALSHI = "https://external-api.kalshi.com"
 ORDERS_PATH = "/trade-api/v2/portfolio/events/orders"
-LEDGER = "orders.json"
+LEDGER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orders.json")
+HELD = ("sent", "bought", "unknown")  # states that stop a second order on a market
 
 # The fair price is built from sportsbooks only, so prediction markets and
 # betting exchanges are left out of it.
@@ -39,7 +40,7 @@ NOT_SPORTSBOOKS = {
 
 
 def fetch(league, market, key, cursor=None):
-    params = {"league": league, "markets": market}
+    params = {"league": league, "markets": market, "limit": 100}
     if cursor:
         params["cursor"] = cursor
     request = urllib.request.Request(
@@ -143,17 +144,37 @@ def print_table(rows):
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
+def hold_lock():
+    """One trading run at a time: two runs must not read the same empty ledger."""
+    lock = open(LEDGER + ".lock", "w")
+    try:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass  # no file locks on this system: do not start two runs at once
+    except OSError:
+        sys.exit("Another run of this bot is trading right now. Wait for it to finish.")
+    return lock
+
+
 def load_ledger():
+    if not os.path.exists(LEDGER):
+        return {}
     try:
         with open(LEDGER) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+            ledger = json.load(f)
+    except (OSError, ValueError) as error:
+        sys.exit(f"{LEDGER} cannot be read ({error}). Fix or move it before trading: "
+                 "without it the bot cannot tell what it already bought.")
+    if not isinstance(ledger, dict):
+        sys.exit(f"{LEDGER} is not in the bot's format. Fix or move it before trading.")
+    return ledger
 
 
 def save_ledger(ledger):
-    with open(LEDGER, "w") as f:
+    with open(LEDGER + ".tmp", "w") as f:
         json.dump(ledger, f, indent=2)
+    os.replace(LEDGER + ".tmp", LEDGER)
 
 
 def open_client():
@@ -185,17 +206,17 @@ def sign(private_key, message):
 
 
 def place(client, row, stake):
-    """Buy up to `stake` dollars of one outcome, never paying above the price we saw.
+    """Buy up to `stake` dollars of one outcome at the price we saw or better.
 
     Immediate-or-cancel: whatever does not fill at once is cancelled, so the
     bot leaves no resting orders behind. `market_id` is the ticker of the
     market whose YES side is this outcome, so a bid on it backs this side.
     """
     key_id, private_key = client
-    cents = int(row["price"] * 100)  # rounded down: never above the price we saw
+    cents = round(row["price"] * 100)  # the ask we saw, in cents
     count = int(stake * 100 // cents) if cents >= 1 else 0
     if count < 1:
-        raise ValueError(f"${stake:.2f} buys no contract at {cents} cents")
+        return "none", f"${stake:.2f} buys no contract at {cents} cents"
     body = json.dumps({
         "ticker": row["market_id"],
         "side": "bid",
@@ -211,54 +232,78 @@ def place(client, row, stake):
         "KALSHI-ACCESS-TIMESTAMP": stamp,
         "KALSHI-ACCESS-SIGNATURE": sign(private_key, (stamp + "POST" + ORDERS_PATH).encode()),
         "Content-Type": "application/json",
+        "User-Agent": "dino-markets-trading-bot",
     })
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             answer = json.load(response)
     except urllib.error.HTTPError as error:
-        raise RuntimeError(f"Kalshi answered {error.code}: {error.read().decode(errors='replace')[:300]}")
+        if error.code >= 500:
+            raise  # Kalshi may or may not have taken the order
+        return "none", f"Kalshi refused it ({error.code}): {error.read().decode(errors='replace')[:300]}"
     order = answer.get("order", answer)
-    return f"order {order.get('order_id')}, {count} contracts asked, {order.get('remaining_count')} left unfilled"
+    filled = float(order.get("fill_count") or 0)
+    if filled > 0:
+        return "bought", (f"{filled:g} of {count} contracts at {order.get('average_fill_price')} each, "
+                          f"fee {order.get('average_fee_paid')} each, order {order.get('order_id')}")
+    return "none", f"nothing was on offer at {cents} cents"
 
 
 def trade(rows, args):
-    """Buy each side the venue prices below fair, once per market."""
+    """Buy each side the venue prices below fair, once per market.
+
+    orders.json holds one entry per market with a state: "sent" (the order went
+    out and the run died before the answer), "bought", "unknown" (the answer
+    never came, so the order may have gone through) and "none" (nothing was
+    bought). A market in one of the first three states is skipped.
+    """
+    lock = hold_lock()  # held until the program exits
     ledger = load_ledger()
-    picks = []
+    picks, seen = [], set()
     for r in rows:
         if r["gap"] < args.min_gap:
             continue  # the venue is dearer than fair: nothing to buy
+        entry = ledger.get(r["market_id"] or "")
         if r["live"]:
             reason = "game is in play"
         elif not r["market_id"]:
             reason = "no market id in the answer"
-        elif r["market_id"] in ledger:
-            reason = "already bought in an earlier run"
+        elif r["market_id"] in seen:
+            continue
+        elif entry and entry.get("state", "sent") in HELD:
+            reason = f"already in orders.json as {entry.get('state', 'sent')}"
         else:
+            seen.add(r["market_id"])
             picks.append(r)
             continue
-        print(f"skip  {r['side']} ({r['game']}): {reason}")
+        print(f"skip   {r['side']} ({r['game']}): {reason}")
     picks = picks[:args.max_orders]
     if not picks:
         print("Nothing to buy.")
-        return
+        return lock
     client = open_client()
     for r in picks:
         label = f"{r['side']} at {r['price']:.3f} or better, ${args.stake:.2f} ({r['game']})"
         # Written before the order goes out: if the run dies mid-order, the
         # next run skips this market instead of buying it twice.
-        ledger[r["market_id"]] = {"side": r["side"], "game": r["game"], "price": round(r["price"], 4),
-                                  "stake": args.stake, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                  "result": "sent"}
+        entry = {"side": r["side"], "game": r["game"], "price": round(r["price"], 4), "stake": args.stake,
+                 "at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "state": "sent"}
+        ledger[r["market_id"]] = entry
         save_ledger(ledger)
         try:
-            answer = place(client, r, args.stake)
-            ledger[r["market_id"]]["result"] = str(answer)
-            print(f"buy   {label}: {answer}")
-        except Exception as error:  # the venue refused, or nothing was on offer at that price
-            ledger[r["market_id"]]["result"] = f"failed: {error}"
-            print(f"fail  {label}: {error}")
+            state, text = place(client, r, args.stake)
+        except Exception as error:  # no answer: the order may or may not have gone through
+            state, text = "unknown", f"{type(error).__name__}: {error}"
+        entry["state"], entry["result"] = state, text
         save_ledger(ledger)
+        if state == "bought":
+            print(f"bought {label}: {text}")
+        elif state == "none":
+            print(f"none   {label}: {text}")
+        else:
+            print(f"check  {label}: {text}. The order may have gone through: look at your {VENUE_NAME} "
+                  "account. This market is skipped until you remove it from orders.json.")
+    return lock
 
 
 def main():
@@ -304,7 +349,7 @@ def main():
         print(f"No {VENUE_NAME} price is {args.min_gap:g}+ points from the sportsbook fair price right now.")
     if args.trade:
         print()
-        trade(rows, args)
+        lock = trade(rows, args)  # noqa: F841 (kept open so the lock holds)
 
 
 if __name__ == "__main__":
